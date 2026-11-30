@@ -107,15 +107,62 @@ gboolean gfm_set_permissions(GFile *file, guint32 mode, GError **error) {
 
 static gboolean delete_node(GFile *file, GError **error);
 
+typedef struct {
+    goffset total;
+    goffset done;
+    GfmProgressCallback cb;
+    gpointer ud;
+} GfmCopyProgress;
+
+static void copy_node_progress(goffset current_num_bytes, goffset total_num_bytes, gpointer user_data) {
+    (void)total_num_bytes;
+    GfmCopyProgress *p = user_data;
+    if (!p || !p->cb) return;
+    goffset cur = p->done + current_num_bytes;
+    if (cur > p->total && p->total > 0) cur = p->total;
+    p->cb(cur, p->total, p->ud);
+}
+
+static goffset compute_tree_size(GFile *file, GCancellable *cancellable) {
+    GError *err = NULL;
+    GFileInfo *info = g_file_query_info(file,
+        G_FILE_ATTRIBUTE_STANDARD_TYPE "," G_FILE_ATTRIBUTE_STANDARD_SIZE "," G_FILE_ATTRIBUTE_STANDARD_IS_SYMLINK,
+        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancellable, &err);
+    if (!info) { g_clear_error(&err); return 0; }
+    goffset size = 0;
+    if (g_file_info_get_is_symlink(info)) {
+        size = 0;
+    } else if (g_file_info_get_file_type(info) == G_FILE_TYPE_DIRECTORY) {
+        GFileEnumerator *en = g_file_enumerate_children(file, G_FILE_ATTRIBUTE_STANDARD_NAME,
+            G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancellable, &err);
+        if (en) {
+            GFileInfo *child;
+            while ((child = g_file_enumerator_next_file(en, cancellable, &err)) != NULL) {
+                GFile *child_file = g_file_get_child(file, g_file_info_get_name(child));
+                size += compute_tree_size(child_file, cancellable);
+                g_object_unref(child_file);
+                g_object_unref(child);
+            }
+            g_object_unref(en);
+        }
+        g_clear_error(&err);
+    } else {
+        size = g_file_info_get_size(info);
+        if (size < 0) size = 0;
+    }
+    g_object_unref(info);
+    return size;
+}
+
 static gboolean copy_node(GFile *source, GFile *destination,
                           GCancellable *cancellable,
-                          GfmProgressCallback progress_callback,
-                          gpointer progress_data, GError **error) {
+                          GfmCopyProgress *prog, GError **error) {
     GFileInfo *info = g_file_query_info(
         source,
         G_FILE_ATTRIBUTE_STANDARD_TYPE ","
         G_FILE_ATTRIBUTE_STANDARD_IS_SYMLINK ","
-        G_FILE_ATTRIBUTE_STANDARD_SYMLINK_TARGET,
+        G_FILE_ATTRIBUTE_STANDARD_SYMLINK_TARGET ","
+        G_FILE_ATTRIBUTE_STANDARD_SIZE,
         G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancellable, error);
     if (info == NULL) {
         return FALSE;
@@ -132,7 +179,8 @@ static gboolean copy_node(GFile *source, GFile *destination,
                                                  cancellable, error);
         }
     } else if (g_file_info_get_file_type(info) == G_FILE_TYPE_DIRECTORY) {
-        if (g_file_make_directory(destination, cancellable, error)) {
+        GError *mkdir_error = NULL;
+        if (g_file_make_directory(destination, cancellable, &mkdir_error)) {
             GFileEnumerator *enumerator = g_file_enumerate_children(
                 source, G_FILE_ATTRIBUTE_STANDARD_NAME,
                 G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancellable, error);
@@ -141,18 +189,12 @@ static gboolean copy_node(GFile *source, GFile *destination,
                 GFileInfo *child_info;
                 while ((child_info = g_file_enumerator_next_file(
                             enumerator, cancellable, error)) != NULL) {
-                    const gchar *child_name =
-                        g_file_info_get_name(child_info);
-                    GFile *source_child =
-                        gfm_child_named(source, child_name, error);
-                    GFile *destination_child =
-                        source_child != NULL
-                            ? gfm_child_named(destination, child_name, error)
-                            : NULL;
+                    const gchar *child_name = g_file_info_get_name(child_info);
+                    GFile *source_child = gfm_child_named(source, child_name, error);
+                    GFile *destination_child = source_child != NULL
+                        ? gfm_child_named(destination, child_name, error) : NULL;
                     if (source_child == NULL || destination_child == NULL ||
-                        !copy_node(source_child, destination_child,
-                                   cancellable, progress_callback,
-                                   progress_data, error)) {
+                        !copy_node(source_child, destination_child, cancellable, prog, error)) {
                         success = FALSE;
                         g_clear_object(&source_child);
                         g_clear_object(&destination_child);
@@ -163,9 +205,7 @@ static gboolean copy_node(GFile *source, GFile *destination,
                     g_object_unref(destination_child);
                     g_object_unref(child_info);
                 }
-                if (success && error != NULL && *error != NULL) {
-                    success = FALSE;
-                }
+                if (success && error != NULL && *error != NULL) success = FALSE;
                 g_object_unref(enumerator);
             }
             if (!success) {
@@ -173,11 +213,48 @@ static gboolean copy_node(GFile *source, GFile *destination,
                 delete_node(destination, &cleanup_error);
                 g_clear_error(&cleanup_error);
             }
+        } else if (g_error_matches(mkdir_error, G_IO_ERROR, G_IO_ERROR_EXISTS)) {
+            /* destination dir exists - merge into it */
+            g_clear_error(&mkdir_error);
+            GFileEnumerator *enumerator = g_file_enumerate_children(
+                source, G_FILE_ATTRIBUTE_STANDARD_NAME,
+                G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, cancellable, error);
+            if (enumerator != NULL) {
+                success = TRUE;
+                GFileInfo *child_info;
+                while ((child_info = g_file_enumerator_next_file(
+                            enumerator, cancellable, error)) != NULL) {
+                    const gchar *child_name = g_file_info_get_name(child_info);
+                    GFile *source_child = gfm_child_named(source, child_name, error);
+                    GFile *destination_child = source_child != NULL
+                        ? gfm_child_named(destination, child_name, error) : NULL;
+                    if (source_child == NULL || destination_child == NULL ||
+                        !copy_node(source_child, destination_child, cancellable, prog, error)) {
+                        success = FALSE;
+                        g_clear_object(&source_child);
+                        g_clear_object(&destination_child);
+                        g_object_unref(child_info);
+                        break;
+                    }
+                    g_object_unref(source_child);
+                    g_object_unref(destination_child);
+                    g_object_unref(child_info);
+                }
+                if (success && error != NULL && *error != NULL) success = FALSE;
+                g_object_unref(enumerator);
+            }
+        } else {
+            g_propagate_error(error, mkdir_error);
         }
     } else {
-        success = g_file_copy(source, destination, G_FILE_COPY_NONE,
-                              cancellable, progress_callback, progress_data,
-                              error);
+        goffset file_size = g_file_info_get_size(info);
+        if (file_size < 0) file_size = 0;
+        success = g_file_copy(source, destination, G_FILE_COPY_OVERWRITE,
+                              cancellable, prog ? copy_node_progress : NULL, prog, error);
+        if (success && prog) {
+            prog->done += file_size;
+            if (prog->cb) prog->cb(prog->done > prog->total ? prog->total : prog->done, prog->total, prog->ud);
+        }
     }
 
     g_object_unref(info);
@@ -250,14 +327,22 @@ gboolean gfm_copy_to_directory_full(
     if (destination == NULL) {
         return FALSE;
     }
-    gboolean success = copy_node(source, destination, cancellable,
-                                 progress_callback, progress_data, error);
+    GfmCopyProgress prog = {0};
+    prog.total = compute_tree_size(source, cancellable);
+    prog.done = 0;
+    prog.cb = progress_callback;
+    prog.ud = progress_data;
+    if (prog.cb) prog.cb(0, prog.total, prog.ud);
+    gboolean success = copy_node(source, destination, cancellable, &prog, error);
+    if (success && prog.cb) prog.cb(prog.total, prog.total, prog.ud);
     g_object_unref(destination);
     return success;
 }
 
-gboolean gfm_move_to_directory(GFile *source, GFile *destination_directory,
-                               GError **error) {
+gboolean gfm_move_to_directory_full(
+    GFile *source, GFile *destination_directory, GCancellable *cancellable,
+    GfmProgressCallback progress_callback, gpointer progress_data,
+    GError **error) {
     g_return_val_if_fail(G_IS_FILE(source), FALSE);
     g_return_val_if_fail(G_IS_FILE(destination_directory), FALSE);
     GFile *destination =
@@ -265,11 +350,41 @@ gboolean gfm_move_to_directory(GFile *source, GFile *destination_directory,
     if (destination == NULL) {
         return FALSE;
     }
+    GError *move_error = NULL;
     gboolean success =
-        g_file_move(source, destination, G_FILE_COPY_NONE, NULL, NULL, NULL,
-                    error);
+        g_file_move(source, destination, G_FILE_COPY_NONE, cancellable, NULL, NULL,
+                    &move_error);
+    if (!success && move_error != NULL &&
+        g_error_matches(move_error, G_IO_ERROR, G_IO_ERROR_WOULD_RECURSE)) {
+        g_clear_error(&move_error);
+        GfmCopyProgress prog = {0};
+        prog.total = compute_tree_size(source, cancellable);
+        prog.done = 0;
+        prog.cb = progress_callback;
+        prog.ud = progress_data;
+        if (prog.cb) prog.cb(0, prog.total, prog.ud);
+        success = copy_node(source, destination, cancellable, &prog, &move_error);
+        if (success) {
+            if (prog.cb) prog.cb(prog.total, prog.total, prog.ud);
+            GError *delete_error = NULL;
+            if (!delete_node(source, &delete_error)) {
+                g_clear_error(&delete_error);
+                /* copy succeeded; keep destination, report partial move */
+            }
+        }
+    }
+    if (!success) {
+        g_propagate_error(error, move_error);
+    } else {
+        g_clear_error(&move_error);
+    }
     g_object_unref(destination);
     return success;
+}
+
+gboolean gfm_move_to_directory(GFile *source, GFile *destination_directory,
+                               GError **error) {
+    return gfm_move_to_directory_full(source, destination_directory, NULL, NULL, NULL, error);
 }
 
 gboolean gfm_rename(GFile *source, const gchar *new_name, GError **error) {

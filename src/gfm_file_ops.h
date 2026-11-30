@@ -22,6 +22,10 @@ gboolean gfm_copy_to_directory_full(
     GError **error);
 gboolean gfm_move_to_directory(GFile *source, GFile *destination_directory,
                                GError **error);
+gboolean gfm_move_to_directory_full(
+    GFile *source, GFile *destination_directory, GCancellable *cancellable,
+    GfmProgressCallback progress_callback, gpointer progress_data,
+    GError **error);
 gboolean gfm_rename(GFile *source, const gchar *new_name, GError **error);
 gboolean gfm_trash(GFile *source, GError **error);
 gboolean gfm_delete(GFile *source, GError **error);

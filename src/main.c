@@ -64,7 +64,7 @@
 #define C_TEXT        "#e0c3fc"
 #define C_MUTED       "#9d7bba"
 #define C_ACCENT      "#c77dff"
-#define C_SEL         "#32143f"
+#define C_SEL         "#6b3fa0"
 #define C_BTN         "#32143f"
 #define C_BTN_HOT     "#4a1f60"
 
@@ -298,7 +298,14 @@ typedef struct {
     char      copy_error[TEXT_SIZE];
     char      copy_done[TEXT_SIZE];
     int       copy_done_ticks;
+    goffset   copy_bytes_done;
+    goffset   copy_bytes_total;
+    gint64    copy_start_us;
     int       shutting_down;
+
+    /* undo trash */
+    char      trash_undo[64][PATH_MAX];
+    int       trash_undo_count;
 
     /* ── selection size (recursive) ── */
     pthread_t sel_size_thread;
@@ -324,6 +331,7 @@ typedef struct {
     char      dialog_prompt[TEXT_SIZE];
     char      dialog_value[TEXT_SIZE];
     int       dialog_len;
+    int       dialog_confirm; /* 1 = no text input, Enter confirms */
     void    (*dialog_ok)(void *app);  /* callback when user confirms */
 
     /* ── directory picker (for copy/move/extract) ── */
@@ -1299,16 +1307,16 @@ static void load_config(App *a) {
     {
         typedef struct { const char *name; const char *bg; const char *panel; const char *edge; const char *field; const char *field_on; const char *text; const char *muted; const char *accent; const char *sel; const char *btn; const char *btn_hot; } P;
         static const P presets[] = {
-            {"Purple","#1a0b2e","#241033","#7b2cbf","#2d1b3d","#32143f","#e0c3fc","#9d7bba","#c77dff","#32143f","#241033","#32143f"},
-            {"Black","#101010","#202020","#666666","#292929","#383838","#f5f5f5","#b8b8b8","#c4c4c4","#383838","#202020","#383838"},
-            {"White","#ffffff","#e8e8e8","#666666","#ffffff","#d4d4d4","#171717","#5a5a5a","#414141","#d4d4d4","#e8e8e8","#d4d4d4"},
-            {"Gray","#101010","#202020","#666666","#292929","#383838","#f5f5f5","#b8b8b8","#a0a0a0","#383838","#202020","#383838"},
-            {"Blue","#161e27","#27323f","#5e82aa","#303c4b","#40566f","#ebf0f5","#a4b4c6","#55a5ff","#40566f","#27323f","#40566f"},
-            {"Green","#17231a","#28382c","#61966f","#314435","#41634a","#ebf2ed","#a5bdab","#5bd27a","#41634a","#28382c","#41634a"},
-            {"Orange","#271e16","#3f3127","#aa7e5d","#4b3b2f","#6f543f","#f5efeb","#c6b2a3","#ff9c52","#6f543f","#3f3127","#6f543f"},
-            {"Yellow","#252214","#3b3623","#a09053","#47412c","#695f39","#f4f2e9","#c1ba9f","#e7c43c","#695f39","#3b3623","#695f39"},
-            {"Red","#27181a","#3f292c","#aa666e","#4b3235","#6f4449","#f5eced","#c6a7ab","#ff6678","#6f4449","#3f292c","#6f4449"},
-            {"Pink","#271a20","#3f2c35","#aa6e8a","#4b353f","#6f495b","#f5edf1","#c6abb7","#ff78b7","#6f495b","#3f2c35","#6f495b"},
+            {"Purple","#1a0b2e","#241033","#7b2cbf","#2d1b3d","#32143f","#e0c3fc","#9d7bba","#c77dff","#6b3fa0","#241033","#32143f"},
+            {"Black","#101010","#202020","#666666","#292929","#383838","#f5f5f5","#b8b8b8","#c4c4c4","#555555","#202020","#383838"},
+            {"White","#ffffff","#e8e8e8","#666666","#ffffff","#d4d4d4","#171717","#5a5a5a","#414141","#b0c4de","#e8e8e8","#d4d4d4"},
+            {"Gray","#101010","#202020","#666666","#292929","#383838","#f5f5f5","#b8b8b8","#a0a0a0","#555555","#202020","#383838"},
+            {"Blue","#161e27","#27323f","#5e82aa","#303c4b","#40566f","#ebf0f5","#a4b4c6","#55a5ff","#5a7fa8","#27323f","#40566f"},
+            {"Green","#17231a","#28382c","#61966f","#314435","#41634a","#ebf2ed","#a5bdab","#5bd27a","#5a8a66","#28382c","#41634a"},
+            {"Orange","#271e16","#3f3127","#aa7e5d","#4b3b2f","#6f543f","#f5efeb","#c6b2a3","#ff9c52","#9a7658","#3f3127","#6f543f"},
+            {"Yellow","#252214","#3b3623","#a09053","#47412c","#695f39","#f4f2e9","#c1ba9f","#e7c43c","#948550","#3b3623","#695f39"},
+            {"Red","#27181a","#3f292c","#aa666e","#4b3235","#6f4449","#f5eced","#c6a7ab","#ff6678","#986068","#3f292c","#6f4449"},
+            {"Pink","#271a20","#3f2c35","#aa6e8a","#4b353f","#6f495b","#f5edf1","#c6abb7","#ff78b7","#986880","#3f2c35","#6f495b"},
         };
         char sys[1024]; const char *xdg=getenv("XDG_CONFIG_HOME"), *home=getenv("HOME");
         if(xdg&&*xdg) snprintf(sys,sizeof(sys),"%s/GnuChanSettings/system.conf",xdg);
@@ -2224,6 +2232,8 @@ static void copy_progress_cb(goffset cur, goffset total, gpointer ud) {
     App *a = ud;
     pthread_mutex_lock(&a->copy_mutex);
     a->copy_fraction = total > 0 ? (double)cur / (double)total : 0.0;
+    a->copy_bytes_done = cur;
+    a->copy_bytes_total = total;
     pthread_mutex_unlock(&a->copy_mutex);
 }
 
@@ -2250,11 +2260,15 @@ static void *copy_worker(void *ud) {
         g_free(base);
         g_free(p);
         a->copy_fraction = 0.0;
+        a->copy_bytes_done = 0;
+        a->copy_bytes_total = 0;
+        a->copy_start_us = g_get_monotonic_time();
         pthread_mutex_unlock(&a->copy_mutex);
 
         GError *err = NULL;
         if (job.job_type == 1) {
-            gfm_move_to_directory(job.source, job.destination_directory, &err);
+            gfm_move_to_directory_full(job.source, job.destination_directory,
+                                       NULL, copy_progress_cb, a, &err);
         } else if (job.job_type == 2) {
             char *bname = g_file_get_basename(job.source);
             extract_archive_file_sync(job.source, bname ? bname : "", job.destination_directory, job.extract_mode, &err);
@@ -2283,6 +2297,9 @@ static void *copy_worker(void *ud) {
             a->copy_running = 0;
             a->copy_fraction = 0.0;
             a->copy_current[0] = '\0';
+            a->copy_bytes_done = 0;
+            a->copy_bytes_total = 0;
+            a->copy_start_us = 0;
         }
         pthread_mutex_unlock(&a->copy_mutex);
 
@@ -2567,10 +2584,18 @@ static void start_dialog(App *a, const char *title, const char *prompt,
     snprintf(a->dialog_prompt, sizeof(a->dialog_prompt), "%s", prompt);
     a->dialog_value[0] = '\0';
     a->dialog_len = 0;
+    a->dialog_confirm = 0;
     a->dialog_ok  = ok_cb;
     a->dialog_open = 1;
     a->err_open    = 0;
     a->props_open  = 0;
+    draw_app(a);
+}
+
+static void start_confirm(App *a, const char *title, const char *prompt,
+                          void (*ok_cb)(void *)) {
+    start_dialog(a, title, prompt, ok_cb);
+    a->dialog_confirm = 1;
     draw_app(a);
 }
 
@@ -2766,6 +2791,7 @@ typedef struct { const char *icon; const char *label; int id; } MenuItem;
 #define MENU_UNRAR_HERE   28
 #define MENU_UNRAR_TO     29
 #define MENU_PLAY         30
+#define MENU_RUN          31
 
 static MenuItem g_menu_items[40];
 static int g_menu_count = 0;
@@ -2811,7 +2837,10 @@ static void build_context_menu(App *a) {
     g_menu_count = 0;
     Entry *sel = (a->list_sel >= 0 && a->list_sel < a->entry_count) ? &a->entries[a->list_sel] : NULL;
     if (a->menu_on_file && sel) {
+        menu_push("", "Open", MENU_NONE);
         menu_push("↗", "Open", MENU_OPEN);
+        if (sel->ftype != FT_DIR)
+            menu_push("▶", "Run", MENU_RUN);
         if (file_is_media(sel))
             menu_push("▶", "Play", MENU_PLAY);
         if (file_is_windows_exec(sel) && has_cmd("wine"))
@@ -2820,6 +2849,8 @@ static void build_context_menu(App *a) {
             size_t _nl = strlen(sel->name);
             int _is_zip = (_nl >= 4 && strcasecmp(sel->name + _nl - 4, ".zip") == 0);
             int _is_rar = (_nl >= 4 && strcasecmp(sel->name + _nl - 4, ".rar") == 0);
+            menu_push("", "", MENU_NONE);
+            menu_push("", "Archive", MENU_NONE);
             menu_push("📦", "Extract Here", MENU_EXTRACT_HERE);
             menu_push("📂", "Extract to...", MENU_EXTRACT_TO);
             if (_is_zip) {
@@ -2832,30 +2863,37 @@ static void build_context_menu(App *a) {
             }
         }
         menu_push("", "", MENU_NONE);
+        menu_push("", "Edit", MENU_NONE);
         menu_push("⧉", "Copy", MENU_COPY);
         menu_push("✂", "Cut", MENU_CUT);
         menu_push("📋", "Paste", MENU_PASTE);
         menu_push("⌘", "Copy Path", MENU_COPY_PATH);
         menu_push("⎘", "Copy to...", MENU_COPYTO);
         menu_push("➜", "Move to...", MENU_MOVETO);
-        menu_push("", "", MENU_NONE);
         menu_push("✎", "Rename", MENU_RENAME);
+        menu_push("", "", MENU_NONE);
+        menu_push("", "File", MENU_NONE);
         menu_push("🗑", "Move to Trash", MENU_TRASH);
         menu_push("✖", "Delete Permanently", MENU_DELETE);
-        menu_push("", "", MENU_NONE);
         menu_push("ℹ", "Properties", MENU_PROPS);
     } else {
+        menu_push("", "Create", MENU_NONE);
         menu_push("+", "New Folder", MENU_NEWFOLDER);
         menu_push("+", "New File", MENU_NEWFILE);
+        menu_push("", "", MENU_NONE);
+        menu_push("", "Clipboard", MENU_NONE);
         menu_push("📋", "Paste", MENU_PASTE);
-        menu_push("↻", "Refresh", MENU_REFRESH);
         if (selected_count(a) > 0) {
             menu_push("", "", MENU_NONE);
+            menu_push("", "Selection", MENU_NONE);
             menu_push("ℹ", "Properties", MENU_PROPS);
         }
         menu_push("", "", MENU_NONE);
+        menu_push("", "View", MENU_NONE);
+        menu_push("↻", "Refresh", MENU_REFRESH);
         menu_push("▦", a->icon_mode ? "List View" : "Icon View", a->icon_mode ? MENU_VIEW_LIST : MENU_VIEW_ICONS);
         menu_push("", "", MENU_NONE);
+        menu_push("", "Sort", MENU_NONE);
         menu_push(a->sort_mode == SORT_NAME ? "●" : "○", "Sort by Name", MENU_SORT_NAME);
         menu_push(a->sort_mode == SORT_DATE ? "●" : "○", "Sort by Date", MENU_SORT_DATE);
         menu_push(a->sort_mode == SORT_TYPE ? "●" : "○", "Sort by Type", MENU_SORT_TYPE);
@@ -2981,6 +3019,27 @@ static void rename_start(App *a, int index) {
     a->rename_sel_anchor = -1;
     a->caret_on = 1; a->caret_tick = 0;
     draw_app(a);
+}
+
+static void cb_delete_confirmed(void *ud) {
+    App *a = ud;
+    int count = selected_count(a);
+    Entry *sel = (a->list_sel >= 0 && a->list_sel < a->entry_count) ? &a->entries[a->list_sel] : NULL;
+    if (count == 0 && !sel) return;
+    GError *err = NULL;
+    gboolean ok = TRUE;
+    if (count > 0) {
+        for (int i = 0; i < a->entry_count; i++) {
+            if (!a->entries[i].selected) continue;
+            g_clear_error(&err);
+            if (!gfm_delete(a->entries[i].file, &err)) ok = FALSE;
+        }
+    } else if (sel) {
+        if (!gfm_delete(sel->file, &err)) ok = FALSE;
+    }
+    if (!ok && err) { show_error(a, "Delete failed", err->message); g_error_free(err); }
+    else if (err) g_error_free(err);
+    refresh_listing(a);
 }
 
 static void cb_newfile_ok(void *ud) {
@@ -3164,6 +3223,25 @@ static void perform_menu(App *a, int id) {
     case MENU_PLAY:
         if (sel) play_media(a, sel);
         break;
+    case MENU_RUN:
+        if (sel) {
+            char *path = g_file_get_path(sel->file);
+            if (path) {
+                char *argv[] = {path, NULL};
+                GError *rerr = NULL;
+                if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL, NULL, &rerr)) {
+                    g_clear_error(&rerr);
+                    g_app_info_launch_default_for_uri_async(
+                        g_file_get_uri(sel->file), NULL, NULL, NULL, NULL);
+                }
+                g_free(path);
+            } else {
+                char *uri = g_file_get_uri(sel->file);
+                g_app_info_launch_default_for_uri_async(uri, NULL, NULL, NULL, NULL);
+                g_free(uri);
+            }
+        }
+        break;
     case MENU_COPY_PATH:
         if (sel || selected_count(a) > 0) {
             /* copy filesystem path(s) as plain text */
@@ -3213,15 +3291,24 @@ static void perform_menu(App *a, int id) {
     case MENU_TRASH: {
         int count = selected_count(a);
         if (count == 0 && !sel) break;
+        a->trash_undo_count = 0;
         GError *err = NULL;
         gboolean ok = TRUE;
         if (count > 0) {
             for (int i = 0; i < a->entry_count; i++) {
                 if (!a->entries[i].selected) continue;
+                if (a->trash_undo_count < 64) {
+                    char *p = g_file_get_path(a->entries[i].file);
+                    if (p) { snprintf(a->trash_undo[a->trash_undo_count], PATH_MAX, "%s", p); a->trash_undo_count++; g_free(p); }
+                }
                 g_clear_error(&err);
                 if (!gfm_trash(a->entries[i].file, &err)) ok = FALSE;
             }
         } else if (sel) {
+            if (a->trash_undo_count < 64) {
+                char *p = g_file_get_path(sel->file);
+                if (p) { snprintf(a->trash_undo[a->trash_undo_count], PATH_MAX, "%s", p); a->trash_undo_count++; g_free(p); }
+            }
             if (!gfm_trash(sel->file, &err)) ok = FALSE;
         }
         if (!ok && err) { show_error(a, "Move to Trash failed", err->message); g_error_free(err); }
@@ -3232,20 +3319,11 @@ static void perform_menu(App *a, int id) {
     case MENU_DELETE: {
         int count = selected_count(a);
         if (count == 0 && !sel) break;
-        GError *err = NULL;
-        gboolean ok = TRUE;
-        if (count > 0) {
-            for (int i = 0; i < a->entry_count; i++) {
-                if (!a->entries[i].selected) continue;
-                g_clear_error(&err);
-                if (!gfm_delete(a->entries[i].file, &err)) ok = FALSE;
-            }
-        } else if (sel) {
-            if (!gfm_delete(sel->file, &err)) ok = FALSE;
-        }
-        if (!ok && err) { show_error(a, "Delete failed", err->message); g_error_free(err); }
-        else if (err) g_error_free(err);
-        refresh_listing(a);
+        char prompt[320];
+        if (count > 1) snprintf(prompt, sizeof(prompt), "Permanently delete %d items? This cannot be undone.", count);
+        else snprintf(prompt, sizeof(prompt), "Permanently delete \"%.200s\"? This cannot be undone.",
+                      sel ? sel->name : "selected item");
+        start_confirm(a, "Confirm Permanent Delete", prompt, cb_delete_confirmed);
         break;
     }
     case MENU_PROPS:
@@ -3773,8 +3851,13 @@ static void draw_menu(App *a) {
     for (int i = 0; i < count; i++) {
         int iy = my + 2 + i * a->row_h;
         if (g_menu_items[i].id == MENU_NONE) {
-            int ly = iy + a->row_h / 2;
-            draw_line(a, &a->edge, mx + 6, ly, mx + mw - 6, ly);
+            if (g_menu_items[i].label && g_menu_items[i].label[0]) {
+                int ty2 = iy + (a->row_h + a->font->ascent - a->font->descent) / 2;
+                draw_text(a, a->font, &a->muted, mx + PAD, ty2, g_menu_items[i].label);
+            } else {
+                int ly = iy + a->row_h / 2;
+                draw_line(a, &a->edge, mx + 6, ly, mx + mw - 6, ly);
+            }
             continue;
         }
         if (i == a->menu_sel)
@@ -3791,7 +3874,7 @@ static void draw_menu(App *a) {
 
 static void draw_dialog(App *a) {
     if (!a->dialog_open) return;
-    int dw = 480, dh = 160;
+    int dw = 480, dh = a->dialog_confirm ? 130 : 160;
     int dx = (a->win_w - dw) / 2, dy = (a->win_h - dh) / 2;
     fill_rect(a, &a->panel, dx, dy, dw, dh);
     draw_rect(a, &a->edge, dx, dy, dw, dh);
@@ -3799,21 +3882,21 @@ static void draw_dialog(App *a) {
     draw_text(a, a->font_bold, &a->accent, dx + PAD, dy + 20, a->dialog_title);
     draw_text(a, a->font, &a->text, dx + PAD, dy + 48, a->dialog_prompt);
 
-    /* input field */
-    fill_rect(a, &a->field_on, dx + PAD, dy + 58, dw - 2*PAD, BTN_H + 4);
-    draw_rect(a, &a->accent, dx + PAD, dy + 58, dw - 2*PAD, BTN_H + 4);
-    int ty2 = dy + 58 + (BTN_H + 4 + a->font->ascent - a->font->descent) / 2;
-    draw_text_clip(a, a->font, &a->text, dx + PAD + 4, ty2,
-                   dw - 2*PAD - 8, a->dialog_value);
-    if (a->caret_on) {
-        int cw = text_w(a, a->font, a->dialog_value);
-        int maxw = dw - 2*PAD - 10;
-        if (cw > maxw) cw = maxw;
-        int cx = dx + PAD + 4 + cw;
-        draw_line(a, &a->text, cx, dy + 58 + 3, cx, dy + 58 + BTN_H + 1);
+    if (!a->dialog_confirm) {
+        fill_rect(a, &a->field_on, dx + PAD, dy + 58, dw - 2*PAD, BTN_H + 4);
+        draw_rect(a, &a->accent, dx + PAD, dy + 58, dw - 2*PAD, BTN_H + 4);
+        int ty2 = dy + 58 + (BTN_H + 4 + a->font->ascent - a->font->descent) / 2;
+        draw_text_clip(a, a->font, &a->text, dx + PAD + 4, ty2,
+                       dw - 2*PAD - 8, a->dialog_value);
+        if (a->caret_on) {
+            int cw = text_w(a, a->font, a->dialog_value);
+            int maxw = dw - 2*PAD - 10;
+            if (cw > maxw) cw = maxw;
+            int cx = dx + PAD + 4 + cw;
+            draw_line(a, &a->text, cx, dy + 58 + 3, cx, dy + 58 + BTN_H + 1);
+        }
     }
 
-    /* buttons */
     Btn ok_btn  = {dx + dw - 70 - PAD, dy + dh - BTN_H - PAD,
                    64, BTN_H, "OK", 0, -1};
     Btn can_btn = {dx + dw - 70 - PAD - 70, dy + dh - BTN_H - PAD,
@@ -3978,6 +4061,65 @@ static void draw_status_bar(App *a) {
     fill_rect(a, &a->panel, 0, y, a->win_w, STATUS_H);
     draw_line(a, &a->edge, 0, y, a->win_w, y);
     int ty = y + (STATUS_H + a->font->ascent - a->font->descent) / 2;
+
+    pthread_mutex_lock(&a->copy_mutex);
+    int cr = a->copy_running;
+    double frac = a->copy_fraction;
+    int qlen = a->copy_q_len;
+    char cur[TEXT_SIZE]; snprintf(cur, sizeof(cur), "%s", a->copy_current);
+    char cerr[TEXT_SIZE]; snprintf(cerr, sizeof(cerr), "%s", a->copy_error);
+    char cdone[TEXT_SIZE]; snprintf(cdone, sizeof(cdone), "%s", a->copy_done);
+    int done_ticks = a->copy_done_ticks;
+    goffset bytes_done = a->copy_bytes_done;
+    goffset bytes_total = a->copy_bytes_total;
+    gint64 start_us = a->copy_start_us;
+    pthread_mutex_unlock(&a->copy_mutex);
+
+    if (cr || cerr[0] || (cdone[0] && done_ticks > 0)) {
+        char msg[512];
+        int bar_w = 180;
+        int bar_x = a->win_w - bar_w - PAD;
+        int bar_y = y + (STATUS_H - 12) / 2;
+        if (cr) {
+            int pct = (frac > 0.01 && frac <= 1.0) ? (int)(frac * 100.0) : -1;
+            if (pct > 99) pct = 99;
+            char eta[64] = "";
+            if (bytes_total > 0 && bytes_done > 0 && start_us > 0) {
+                gint64 elapsed_us = g_get_monotonic_time() - start_us;
+                if (elapsed_us > 500000) {
+                    double rate = (double)bytes_done / ((double)elapsed_us / 1000000.0);
+                    if (rate > 1.0) {
+                        double rem = (double)(bytes_total - bytes_done) / rate;
+                        if (rem < 0) rem = 0;
+                        int rs = (int)(rem + 0.5);
+                        if (rs < 60) snprintf(eta, sizeof(eta), "  ETA %ds", rs);
+                        else if (rs < 3600) snprintf(eta, sizeof(eta), "  ETA %dm%02ds", rs/60, rs%60);
+                        else snprintf(eta, sizeof(eta), "  ETA %dh%02dm", rs/3600, (rs%3600)/60);
+                    }
+                }
+            }
+            if (qlen > 0)
+                snprintf(msg, sizeof(msg), "Copying/Moving: %.260s (%d left)%s", cur, qlen, eta);
+            else
+                snprintf(msg, sizeof(msg), "Copying/Moving: %.260s%s", cur, eta);
+            fill_rect(a, &a->edge, bar_x, bar_y, bar_w, 12);
+            int pw = (pct >= 0) ? (bar_w - 2) * pct / 100 : (bar_w - 2) / 3;
+            if (pw < 2) pw = 2;
+            if (pw > bar_w - 2) pw = bar_w - 2;
+            fill_rect(a, &a->accent, bar_x + 1, bar_y + 1, pw, 10);
+            char pctbuf[16];
+            if (pct >= 0) snprintf(pctbuf, sizeof(pctbuf), "%d%%", pct);
+            else snprintf(pctbuf, sizeof(pctbuf), "...");
+            draw_text_clip(a, a->font, &a->text, bar_x - 44, ty, 40, pctbuf);
+            draw_text_clip(a, a->font, &a->text, PAD, ty, bar_x - 52 - PAD, msg);
+        } else if (cerr[0]) {
+            snprintf(msg, sizeof(msg), "Error: %.460s", cerr);
+            draw_text_clip(a, a->font, &a->accent, PAD, ty, a->win_w - 2*PAD, msg);
+        } else {
+            draw_text_clip(a, a->font, &a->text, PAD, ty, a->win_w - 2*PAD, cdone);
+        }
+        return;
+    }
 
     int sel_n = 0, sel_dirs = 0;
     guint64 sel_bytes = 0;
@@ -4261,6 +4403,44 @@ static void rename_delete_selection(App *a) {
     a->rename_sel_anchor = -1;
 }
 
+static void undo_trash(App *a) {
+    if (a->trash_undo_count <= 0) return;
+    GFile *trash = g_file_new_for_uri("trash:///");
+    GError *err = NULL;
+    GFileEnumerator *en = g_file_enumerate_children(
+        trash,
+        G_FILE_ATTRIBUTE_STANDARD_NAME "," G_FILE_ATTRIBUTE_TRASH_ORIG_PATH,
+        G_FILE_QUERY_INFO_NOFOLLOW_SYMLINKS, NULL, &err);
+    if (!en) { g_error_free(err); g_object_unref(trash); return; }
+    int restored = 0;
+    for (;;) {
+        GFileInfo *info = NULL; GFile *child = NULL;
+        if (!g_file_enumerator_iterate(en, &info, &child, NULL, &err)) break;
+        if (!info) break;
+        const char *orig = g_file_info_get_attribute_byte_string(info, G_FILE_ATTRIBUTE_TRASH_ORIG_PATH);
+        if (!orig) continue;
+        for (int i = 0; i < a->trash_undo_count; i++) {
+            if (strcmp(orig, a->trash_undo[i]) != 0) continue;
+            GFile *dest = g_file_new_for_path(orig);
+            GFile *parent = g_file_get_parent(dest);
+            if (parent) { g_file_make_directory_with_parents(parent, NULL, NULL); g_object_unref(parent); }
+            GError *merr = NULL;
+            if (g_file_move(child, dest, G_FILE_COPY_NOFOLLOW_SYMLINKS, NULL, NULL, NULL, &merr)) {
+                restored++;
+            } else {
+                g_error_free(merr);
+            }
+            g_object_unref(dest);
+            break;
+        }
+    }
+    g_error_free(err);
+    g_object_unref(en);
+    g_object_unref(trash);
+    a->trash_undo_count = 0;
+    if (restored > 0) refresh_listing(a);
+}
+
 /* ════════════════════════════════════════════════════════════════════
  * Event handling
  * ══════════════════════════════════════════════════════════════════*/
@@ -4423,11 +4603,11 @@ static void handle_key(App *a, XKeyEvent *ev) {
     /* input dialog */
     if (a->dialog_open) {
         if (sym == XK_Return) {
-            if (a->dialog_len > 0 && a->dialog_ok) a->dialog_ok(a);
+            if ((a->dialog_confirm || a->dialog_len > 0) && a->dialog_ok) a->dialog_ok(a);
             a->dialog_open = 0;
         } else if (sym == XK_Escape) {
             a->dialog_open = 0;
-        } else {
+        } else if (!a->dialog_confirm) {
             field_key(a->dialog_value, &a->dialog_len,
                       (int)sizeof(a->dialog_value), sym, input, len);
             a->caret_on = 1; a->caret_tick = 0;
@@ -4488,11 +4668,11 @@ static void handle_key(App *a, XKeyEvent *ev) {
             a->address_sel_anchor = -1;
             a->address_drag = 0;
             if (a->location) address_set(a, a->location);
-        } else if (ctrl && (sym == XK_a || sym == XK_A || sym == XK_l || sym == XK_L)) {
+        } else if ((ctrl && (sym == XK_a || sym == XK_A || sym == XK_l || sym == XK_L)) || (len == 1 && (input[0] == 1 || input[0] == 12))) {
             a->address_sel_anchor = 0;
             a->address_cursor = a->address_len;
             a->caret_on = 1; a->caret_tick = 0;
-        } else if (ctrl && (sym == XK_c || sym == XK_C)) {
+        } else if ((ctrl && (sym == XK_c || sym == XK_C)) || (len == 1 && input[0] == 3)) {
             if (address_has_sel(a)) {
                 int s, e; address_sel_range(a, &s, &e);
                 char *sel = g_strndup(a->address + s, e - s);
@@ -4502,7 +4682,7 @@ static void handle_key(App *a, XKeyEvent *ev) {
                 clipboard_set_text(a, a->address);
             }
             a->caret_on = 1; a->caret_tick = 0;
-        } else if (ctrl && (sym == XK_x || sym == XK_X)) {
+        } else if ((ctrl && (sym == XK_x || sym == XK_X)) || (len == 1 && input[0] == 24)) {
             if (address_has_sel(a)) {
                 int s, e; address_sel_range(a, &s, &e);
                 char *sel = g_strndup(a->address + s, e - s);
@@ -4511,7 +4691,7 @@ static void handle_key(App *a, XKeyEvent *ev) {
                 address_delete_selection(a);
             }
             a->caret_on = 1; a->caret_tick = 0;
-        } else if (ctrl && (sym == XK_v || sym == XK_V)) {
+        } else if ((ctrl && (sym == XK_v || sym == XK_V)) || (len == 1 && input[0] == 22)) {
             clipboard_paste_into_address(a);
         } else if (ctrl && (sym == XK_t || sym == XK_T)) {
             tab_new(a, a->location); return;
@@ -4608,6 +4788,9 @@ static void handle_key(App *a, XKeyEvent *ev) {
                 a->address_cursor = prev;
             }
             a->caret_on = 1; a->caret_tick = 0;
+        } else if (sym == XK_F5) {
+            refresh_sidebar(a);
+            refresh_listing(a);
         } else if (len > 0 && !ctrl) {
             char tmp[64]; int tlen = 0;
             for (int i = 0; i < len && tlen < (int)sizeof(tmp)-1; i++) {
@@ -4644,6 +4827,7 @@ static void handle_key(App *a, XKeyEvent *ev) {
         case XK_c: if (a->list_sel >= 0 || selected_count(a) > 0) clipboard_set_selected(a, 0); break;
         case XK_x: if (a->list_sel >= 0 || selected_count(a) > 0) clipboard_set_selected(a, 1); break;
         case XK_v: clipboard_paste(a); break;
+        case XK_z: case XK_Z: undo_trash(a); break;
         case XK_n: start_dialog(a, "New File", "File name:", cb_newfile_ok); break;
         case XK_N: start_dialog(a, "New Folder", "Folder name:", cb_newdir_ok); break;
         case XK_1: a->icon_mode = 0; a->list_scroll = 0; break;
@@ -4782,12 +4966,12 @@ static void handle_button_press(App *a, XButtonEvent *ev) {
     }
     if (a->dialog_open) {
         /* check OK/Cancel buttons */
-        int dw = 480, dh = 160;
+        int dw = 480, dh = a->dialog_confirm ? 130 : 160;
         int dx = (a->win_w - dw) / 2, dy = (a->win_h - dh) / 2;
         int ok_x = dx + dw - 70 - PAD, ok_y = dy + dh - BTN_H - PAD;
         int can_x = ok_x - 70, can_y = ok_y;
         if (x >= ok_x && x < ok_x+64 && y >= ok_y && y < ok_y+BTN_H) {
-            if (a->dialog_len > 0 && a->dialog_ok) a->dialog_ok(a);
+            if ((a->dialog_confirm || a->dialog_len > 0) && a->dialog_ok) a->dialog_ok(a);
             a->dialog_open = 0;
         } else if (x >= can_x && x < can_x+64 && y >= can_y && y < can_y+BTN_H) {
             a->dialog_open = 0;
@@ -4939,12 +5123,11 @@ static void handle_button_press(App *a, XButtonEvent *ev) {
 
     /* address bar focus (top path input) */
     {
-        int y0 = bar_y() + (BAR_H - BTN_H) / 2;
         int ax = PAD + 28*3 + PAD; /* after back/forward/up icon buttons */
         int go_w = 28;
         int addr_w = a->win_w - ax - go_w - PAD*2;
         if (addr_w < 60) addr_w = 60;
-        if (y >= y0 && y < y0 + BTN_H && x >= ax && x < ax + addr_w) {
+        if (y >= bar_y() && y < bar_y() + BAR_H && x >= ax && x < ax + addr_w) {
             if (!a->address_focused) {
                 a->address_focused = 1;
                 a->search_focused  = 0;
